@@ -22,13 +22,13 @@ classifiers = [
 ]
 dependencies = [
     "pyyaml>=6.0",
-    "numpy>=1.26,<2.3",
+    "numpy>=1.26,<3",
     # The official MCP SDK, pinned to one minor. `memvault mcp` leans on two v2 behaviours —
     # sync tool handlers offloaded to a thread, and return annotations becoming output schemas —
     # that are exactly the sort of thing a point release refines. v2 renamed `FastMCP` to
     # `MCPServer` and removed `mcp.server.fastmcp` with no alias, so a v1 resolution does not
     # degrade, it fails to import. Widen only behind a tested review.
-    "mcp>=2.0.0,<2.1",
+    "mcp>=2.2.0,<2.3",
 ]
 
 [project.optional-dependencies]
