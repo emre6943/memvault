@@ -827,6 +827,17 @@ class TestPinnedClassifierEnvironment:
 
         assert "CLAUDE_CONFIG_DIR=/homes/personal" in caplog.text
 
+    def test_a_secret_looking_variable_is_masked_in_the_log(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        env = {"CLAUDE_CONFIG_DIR": "/homes/personal", "ANTHROPIC_API_KEY": "sk-live-123"}
+        with caplog.at_level(logging.INFO, logger="memvault.classify"):
+            command_runner(ClassifierConfig(env=env))
+
+        assert "sk-live-123" not in caplog.text
+        assert "ANTHROPIC_API_KEY=***" in caplog.text
+        assert "CLAUDE_CONFIG_DIR=/homes/personal" in caplog.text
+
     def test_the_other_three_call_sites_pin_it_too(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """One fix for four callers, because all four spend the same subscription."""
         config = ClassifierConfig(env={"CLAUDE_CONFIG_DIR": "/homes/personal"})

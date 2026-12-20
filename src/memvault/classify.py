@@ -330,6 +330,18 @@ def run_command(
     )
 
 
+_SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|COOKIE", re.IGNORECASE)
+
+
+def _redacted(name: str, value: str) -> str:
+    """The value to log for one pinned variable: shown, unless its name says it is a secret.
+
+    `ClassifierConfig.env` documents that secrets do not belong there, but a config is user input
+    and a log line outlives the mistake, so a secret-looking name is masked rather than trusted.
+    """
+    return "***" if _SECRET_NAME.search(name) else value
+
+
 def command_runner(config: ClassifierConfig) -> CommandRunner:
     """The runner every model-facing call site gets by default: `run_command`, environment pinned.
 
@@ -349,7 +361,7 @@ def command_runner(config: ClassifierConfig) -> CommandRunner:
         # because "which account classified this" should be answerable from the pass log rather
         # than by going looking for a transcript directory. Values, not just names: the value
         # *is* the answer. See `ClassifierConfig.env` on why a secret must not go here.
-        summary = ", ".join(f"{key}={value}" for key, value in sorted(env.items()))
+        summary = ", ".join(f"{key}={_redacted(key, value)}" for key, value in sorted(env.items()))
         logger.info("classifier environment pinned: %s", summary)
 
     def run(argv: Sequence[str], *, prompt: str, timeout: int) -> CommandResult:
