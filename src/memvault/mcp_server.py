@@ -57,7 +57,7 @@ from memvault.area import project_areas
 from memvault.cli import HealthReport, check_health
 from memvault.config import AreaConfig, Config, IndexConfig, VaultConfig
 from memvault.inbox import DECLARED_KEYS, IMPORTANCE_RANGE, TEXT_SUFFIXES, normalize
-from memvault.index import Embedder, IndexBuildError, count_chunks
+from memvault.index import Embedder, IndexBuildError, count_chunks, open_index_readonly
 from memvault.recall import DEFAULT_LIMIT, RecallError, query_embedder
 from memvault.recall import recall as run_recall
 from memvault.writer import (
@@ -321,8 +321,11 @@ class _Service:
             )
             return
         try:
-            self._index = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        except sqlite3.Error as exc:
+            # Read-only: this handle lives for the life of the server, alongside a rebuild
+            # that runs in another process. A long-lived write-capable connection to a
+            # single-writer cache is a defect waiting for a caller, not a convenience.
+            self._index = open_index_readonly(self.db_path, check_same_thread=False)
+        except (sqlite3.Error, IndexBuildError) as exc:
             logger.warning("could not open the index at %s: %s", self.db_path, exc)
 
     def close(self) -> None:

@@ -43,9 +43,11 @@ import re
 import sqlite3
 import time
 from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import quote
 
 import numpy as np
 import numpy.typing as npt
@@ -88,6 +90,19 @@ _PARAM_BATCH = 400
 #: exactly the length of one `build_index` run — the snapshot is a bridge across the wipe, not a
 #: second store of vectors that could drift out of step with the real one.
 _EMBEDDING_SNAPSHOT = "embedding_snapshot"
+
+#: How long any connection waits for a lock before giving up, in seconds.
+#:
+#: Set explicitly because the value that was in force was a library default nobody chose:
+#: `sqlite3.connect` passes its `timeout=5.0` straight to `busy_timeout`, so every connection
+#: here already waited 5 seconds — measured, not assumed. Five is enough for the ordinary WAL
+#: case, where a reader never blocks a writer at all. It is not enough for the one place a lock
+#: is genuinely contended: `open_index` on a database whose schema is not current takes the
+#: write lock to run its DDL, and with a rebuild in another process that failed with
+#: "database is locked" after exactly 5.0 seconds. Waiting is the right answer there and
+#: failing is not, so the wait is long enough to outlast a rebuild and written down where a
+#: future `timeout=` change cannot silently move it.
+BUSY_TIMEOUT_SECONDS = 30.0
 
 #: The tables a wipe has to clear. Every one of them is keyed by vault-relative path and rebuilt
 #: from the files, so forgetting one leaves rows describing a corpus that no longer exists.
@@ -406,11 +421,37 @@ def escape_fts_query(text: str) -> str:
     return " ".join('"' + token.replace('"', '""') + '"' for token in tokens)
 
 
+def read_only_uri(path: Path) -> str:
+    """The connection URI for a read-only open.
+
+    `mode=ro` and nothing else. `immutable=1` would be faster and would silently skip the WAL,
+    which on a WAL-mode database means dropping the newest writes — for the search index, every
+    file the pass currently running has already filed. The path is percent-encoded so a `?` or
+    `#` in it cannot terminate the path component and turn part of the filename into a query
+    parameter.
+    """
+    return f"file:{quote(str(path))}?mode=ro"
+
+
+def _apply_busy_timeout(conn: sqlite3.Connection) -> None:
+    conn.execute(f"PRAGMA busy_timeout = {int(BUSY_TIMEOUT_SECONDS * 1000)}")
+
+
 def open_index(db_path: str | Path) -> sqlite3.Connection:
-    """Open (creating if needed) the index database and ensure its schema."""
+    """Open (creating if needed) the index database and ensure its schema.
+
+    This is the **writable** path, and the only callers that belong on it are the ones that
+    build the index. Anything that merely reads must use `open_index_readonly`: a reader that
+    arrives here creates a database where a mistyped path had none (measured: a 96 KB file
+    under a directory tree it also created), holds a connection that can write to the index
+    (measured: a row inserted through a connection whose only job was to read), and takes the
+    write lock whenever the schema is not already current — which under a concurrent build
+    fails the "reader" with `database is locked`.
+    """
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path))
+    conn = sqlite3.connect(str(path), timeout=BUSY_TIMEOUT_SECONDS)
+    _apply_busy_timeout(conn)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(
         """
@@ -502,6 +543,64 @@ def open_index(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+def open_index_readonly(
+    db_path: str | Path, *, check_same_thread: bool = True
+) -> sqlite3.Connection:
+    """Open an existing index for reading: no DDL, no commit, and no way to create anything.
+
+    The index is a cache with exactly one writer, and every other process that touches it is a
+    reader. `mode=ro` is what makes that structural rather than a convention — a second
+    long-lived consumer cannot create a stray database, cannot take the write lock, and cannot
+    write a row through a handle it opened to search.
+
+    A missing file is caught before connecting: SQLite's `mode=ro` reports it as a generic
+    "unable to open database file", which reads like a permissions problem and sends a reader
+    looking in the wrong place.
+    """
+    path = Path(db_path)
+    if not path.exists():
+        raise IndexBuildError(f"no search index at {path} — build one with `memvault index`.")
+    try:
+        conn = sqlite3.connect(
+            read_only_uri(path),
+            uri=True,
+            timeout=BUSY_TIMEOUT_SECONDS,
+            # Autocommit, because a read-only connection has nothing to commit and the only
+            # transaction it ever opens is the explicit read snapshot below.
+            isolation_level=None,
+            check_same_thread=check_same_thread,
+        )
+    except sqlite3.Error as exc:
+        raise IndexBuildError(f"{path}: could not be opened read-only: {exc}") from exc
+    try:
+        _apply_busy_timeout(conn)
+        conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone()
+    except sqlite3.Error as exc:
+        conn.close()
+        raise IndexBuildError(
+            f"{path} does not hold a MemVault index ({exc}). Run `memvault index` to build one."
+        ) from exc
+    return conn
+
+
+@contextmanager
+def read_snapshot(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Pin one version of the database for the length of a multi-statement read.
+
+    Without this, every statement gets its own snapshot, so a query that runs `match_chunks`
+    and then `fetch_chunks` can straddle the writer's commit. That is not a stale answer, it is
+    an *empty* one: a rebuild reassigns every chunk id, so the ids collected a moment ago match
+    no row. Returning nothing while the vault is fine is the user-visible bug this whole path
+    exists to prevent, so the query blocks on one version instead — and in WAL a reader holding
+    a snapshot does not block the writer, so the rebuild pays nothing for it.
+    """
+    conn.execute("BEGIN DEFERRED")
+    try:
+        yield conn
+    finally:
+        conn.rollback()
+
+
 def _meta_get(conn: sqlite3.Connection, key: str) -> str | None:
     row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
     return str(row[0]) if row else None
@@ -546,7 +645,7 @@ def _has_snapshot(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
-def _reset_for_model(conn: sqlite3.Connection, model_id: str) -> None:
+def _reset_for_model(conn: sqlite3.Connection, model_id: str) -> bool:
     """Wipe stored rows when the embedding model or the schema version changed.
 
     Vectors from two models occupy unrelated spaces; scoring a query from one against
@@ -557,12 +656,26 @@ def _reset_for_model(conn: sqlite3.Connection, model_id: str) -> None:
     different reason, and with a different cost. The vectors are still valid there, so they are
     snapshotted first and the rebuild reuses them; a changed *model* invalidates them, and the
     snapshot is deliberately not taken so nothing can reuse what is no longer comparable.
+
+    **Nothing here commits, and the return value says why.** Published on its own, the wipe is
+    an empty index — measured, with a reader sampling in a second process while the model
+    changed under it: 24 of 1524 samples saw zero chunks, and the count climbed back to full
+    through 516 distinct intermediate values. A live recall answering "nothing in the vault
+    matches" while the vault is fine is a user-visible bug. `True` tells `build_index` to keep
+    the wipe and the repopulation inside one transaction, so a reader sees the whole old index
+    or the whole new one.
     """
     stored = _meta_get(conn, "model_id")
     stored_schema = _meta_get(conn, "schema_version")
     if stored == model_id and stored_schema == SCHEMA_VERSION:
-        return
-    if stored is not None or stored_schema is not None:
+        return False
+    wiping = stored is not None or stored_schema is not None
+    if wiping:
+        # Take the write lock up front. A deferred transaction that tries to upgrade after it
+        # has already read raises SQLITE_BUSY *immediately*, ignoring `busy_timeout`, because
+        # SQLite cannot roll a reader forward onto a newer version of the database. BEGIN
+        # IMMEDIATE is the form that waits.
+        conn.execute("BEGIN IMMEDIATE")
         if stored == model_id:
             _snapshot_embeddings(conn)
         else:
@@ -575,7 +688,7 @@ def _reset_for_model(conn: sqlite3.Connection, model_id: str) -> None:
             conn.execute(f"DELETE FROM {table}")
     _meta_set(conn, "model_id", model_id)
     _meta_set(conn, "schema_version", SCHEMA_VERSION)
-    conn.commit()
+    return wiping
 
 
 def _matches(relative: str, pattern: str) -> bool:
@@ -740,7 +853,11 @@ def build_index(
     resolved = Path(db_path) if db_path is not None else index_config.db_path(vault.name)
     conn = open_index(resolved)
     try:
-        _reset_for_model(conn, embedder.model_id)
+        wiped = _reset_for_model(conn, embedder.model_id)
+        if not wiped:
+            # Nothing was removed, so publishing the two meta rows costs a reader nothing —
+            # and it keeps the common path exactly as it was.
+            conn.commit()
 
         known: dict[str, str] = {
             str(path): str(file_hash)
@@ -834,7 +951,21 @@ def build_index(
                 "content_hash = excluded.content_hash, indexed_at = excluded.indexed_at",
                 (relative, file_hash, time.time()),
             )
-            conn.commit()
+            if not wiped:
+                # Why a commit per file survives here: it is what makes an interrupted run
+                # resumable. Measured — a build killed after 20 of 50 files skipped those 20 on
+                # the next pass. And it cannot hurt a reader on this path, because each file's
+                # chunks are deleted and reinserted inside that one commit: the index a reader
+                # sees is always complete, just a mix of already-rebuilt and not-yet-rebuilt
+                # files (measured: 1770 samples across a same-model rebuild, never once fewer
+                # chunks than it started with).
+                #
+                # A wiped run is the exception, and there the first commit would publish an
+                # empty index. The whole rebuild is one transaction instead. The price is that
+                # a model change or schema bump is no longer resumable, which is the cheap half
+                # of the trade: a changed model has to re-embed everything anyway, and a schema
+                # bump reuses the snapshotted vectors, so restarting one costs I/O and no API.
+                conn.commit()
             indexed += 1
             written += len(chunks)
             links += len(parsed.links)

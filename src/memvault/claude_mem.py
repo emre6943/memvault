@@ -56,9 +56,9 @@ from datetime import date, datetime, time, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from memvault.config import VaultConfig
+from memvault.index import read_only_uri
 
 logger = logging.getLogger(__name__)
 
@@ -272,17 +272,6 @@ class ObservationWindow:
 def resolve_db_path(path: str | Path | None = None) -> Path:
     """Expand a configured or default path. No I/O, so a missing file is not an error yet."""
     return Path(path if path is not None else DEFAULT_DB_PATH).expanduser()
-
-
-def read_only_uri(path: Path) -> str:
-    """The connection URI for a read-only open.
-
-    `mode=ro` and nothing else. `immutable=1` would be faster and would silently skip the WAL,
-    which on a WAL-mode database means dropping the newest sessions — precisely the ones a
-    weekly pass is about. The path is percent-encoded so a `?` or `#` in it cannot terminate
-    the path component and turn part of the filename into a query parameter.
-    """
-    return f"file:{quote(str(path))}?mode=ro"
 
 
 @contextmanager

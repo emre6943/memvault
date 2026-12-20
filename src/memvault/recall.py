@@ -77,7 +77,8 @@ from memvault.index import (
     index_model,
     load_embeddings,
     match_chunks,
-    open_index,
+    open_index_readonly,
+    read_snapshot,
     semantic_available,
 )
 
@@ -552,98 +553,107 @@ def recall(
             f"no search index at {resolved}. Build one with `memvault index` --vault {vault.name}."
         )
 
-    conn = open_index(resolved)
+    # Read-only, and inside one snapshot: this function is a reader, and the rebuild it can
+    # run alongside reassigns every chunk id when it wipes.
     try:
-        total = count_chunks(conn)
-        if total == 0:
-            return RecallResponse(
-                query=query,
-                message=(
-                    f"the index at {resolved} holds no chunks — run `memvault index "
-                    f"--vault {vault.name}` before searching."
-                ),
-            )
-
-        # Two independent ways the semantic half can be missing, and each has its own fix (R12):
-        # this install cannot embed a query, or this index holds nothing to compare one against.
-        # Either way the keyword half is untouched, so the query runs and the answer says which.
-        can_embed = embedder.model_id != NULL_MODEL_ID
-        semantic_on = can_embed and has_embeddings(conn)
-        keyword_only_note = "" if semantic_on else _keyword_only_note(can_embed=can_embed)
-
-        if semantic_on:
-            stored_model = index_model(conn)
-            if stored_model is not None and stored_model != embedder.model_id:
-                raise RecallError(
-                    f"the index was built with {stored_model!r} but this query would use "
-                    f"{embedder.model_id!r}. Vectors from two models are not comparable — "
-                    f"re-run `memvault index --vault {vault.name}`."
+        conn = open_index_readonly(resolved)
+    except IndexBuildError as exc:
+        raise RecallError(str(exc)) from exc
+    try:
+        with read_snapshot(conn):
+            total = count_chunks(conn)
+            if total == 0:
+                return RecallResponse(
+                    query=query,
+                    message=(
+                        f"the index at {resolved} holds no chunks — run `memvault index "
+                        f"--vault {vault.name}` before searching."
+                    ),
                 )
 
-        pool = max(limit * POOL_FACTOR, MIN_POOL) * (FILTER_POOL_FACTOR if filtered else 1)
-        keyword_ids = match_chunks(conn, build_fts_query(query), limit=pool)
-        semantic_ids: list[int] = []
-        similarity: dict[int, float] = {}
-        if semantic_on:
-            semantic_ids, similarity = _semantic_candidates(
-                conn, embedder, query, pool, min_similarity
-            )
+            # Two independent ways the semantic half can be missing, and each has its own fix (R12):
+            # this install cannot embed a query, or this index holds nothing to compare one against.
+            # Either way the keyword half is untouched, so the query runs and the answer says which.
+            can_embed = embedder.model_id != NULL_MODEL_ID
+            semantic_on = can_embed and has_embeddings(conn)
+            keyword_only_note = "" if semantic_on else _keyword_only_note(can_embed=can_embed)
 
-        rows: dict[int, ChunkRow] = {
-            row.id: row for row in fetch_chunks(conn, [*keyword_ids, *semantic_ids])
-        }
+            if semantic_on:
+                stored_model = index_model(conn)
+                if stored_model is not None and stored_model != embedder.model_id:
+                    raise RecallError(
+                        f"the index was built with {stored_model!r} but this query would use "
+                        f"{embedder.model_id!r}. Vectors from two models are not comparable — "
+                        f"re-run `memvault index --vault {vault.name}`."
+                    )
 
-        meta_cache: dict[str, FileMeta] = {}
+            pool = max(limit * POOL_FACTOR, MIN_POOL) * (FILTER_POOL_FACTOR if filtered else 1)
+            keyword_ids = match_chunks(conn, build_fts_query(query), limit=pool)
+            semantic_ids: list[int] = []
+            similarity: dict[int, float] = {}
+            if semantic_on:
+                semantic_ids, similarity = _semantic_candidates(
+                    conn, embedder, query, pool, min_similarity
+                )
 
-        def admits(relative: str) -> bool:
-            if relative not in meta_cache:
-                meta_cache[relative] = file_meta(vault.root, relative)
-            return _passes(meta_cache[relative], wanted, since, until)
+            rows: dict[int, ChunkRow] = {
+                row.id: row for row in fetch_chunks(conn, [*keyword_ids, *semantic_ids])
+            }
 
-        def kept(candidates: Sequence[int]) -> list[int]:
-            surviving = []
-            for chunk_id in candidates:
-                row = rows.get(chunk_id)
-                if row is not None and admits(row.path):
-                    surviving.append(chunk_id)
-            return surviving
+            meta_cache: dict[str, FileMeta] = {}
 
-        keyword_kept = kept(keyword_ids)
-        semantic_kept = kept(semantic_ids)
+            def admits(relative: str) -> bool:
+                if relative not in meta_cache:
+                    meta_cache[relative] = file_meta(vault.root, relative)
+                return _passes(meta_cache[relative], wanted, since, until)
 
-        # Ranks are taken after filtering so the fusion scores what the caller actually asked for,
-        # rather than leaving gaps where excluded chunks used to sit.
-        keyword_rank = {chunk_id: rank for rank, chunk_id in enumerate(keyword_kept, start=1)}
-        semantic_rank = {chunk_id: rank for rank, chunk_id in enumerate(semantic_kept, start=1)}
+            def kept(candidates: Sequence[int]) -> list[int]:
+                surviving = []
+                for chunk_id in candidates:
+                    row = rows.get(chunk_id)
+                    if row is not None and admits(row.path):
+                        surviving.append(chunk_id)
+                return surviving
 
-        scores: dict[int, float] = defaultdict(float)
-        for chunk_id, rank in keyword_rank.items():
-            scores[chunk_id] += weights.keyword / (RRF_K + rank)
-        for chunk_id, rank in semantic_rank.items():
-            scores[chunk_id] += weights.semantic / (RRF_K + rank)
+            keyword_kept = kept(keyword_ids)
+            semantic_kept = kept(semantic_ids)
 
-        candidates = set(scores)
-        facts = fetch_file_metadata(conn, sorted({rows[cid].path for cid in candidates}))
+            # Ranks are taken after filtering so the fusion scores what the caller actually
+            # asked for, rather than leaving gaps where excluded chunks used to sit.
+            keyword_rank = {chunk_id: rank for rank, chunk_id in enumerate(keyword_kept, start=1)}
+            semantic_rank = {chunk_id: rank for rank, chunk_id in enumerate(semantic_kept, start=1)}
 
-        # The graph runs on the fused scores, before the additive terms, so a file cannot be
-        # promoted into being a boost source by its own importance or freshness.
-        strength: dict[str, float] = {}
-        if weights.graph > 0 and candidates:
-            best_by_path: dict[str, float] = {}
-            for chunk_id in candidates:
-                path = rows[chunk_id].path
-                best_by_path[path] = max(best_by_path.get(path, 0.0), scores[chunk_id])
-            strength = _graph_strength(conn, best_by_path=best_by_path, facts=facts)
+            scores: dict[int, float] = defaultdict(float)
+            for chunk_id, rank in keyword_rank.items():
+                scores[chunk_id] += weights.keyword / (RRF_K + rank)
+            for chunk_id, rank in semantic_rank.items():
+                scores[chunk_id] += weights.semantic / (RRF_K + rank)
 
-            # Pool expansion is gated on the same weight: with the graph off, the candidate set
-            # is exactly what the two modes returned, which is what the zero-weight bridge means.
-            fresh = [path for path in sorted(strength) if path not in best_by_path]
-            for row in fetch_leading_chunks(conn, fresh):
-                if not admits(row.path):
-                    continue
-                rows[row.id] = row
-                candidates.add(row.id)
-            facts.update(fetch_file_metadata(conn, sorted({rows[cid].path for cid in candidates})))
+            candidates = set(scores)
+            facts = fetch_file_metadata(conn, sorted({rows[cid].path for cid in candidates}))
+
+            # The graph runs on the fused scores, before the additive terms, so a file cannot be
+            # promoted into being a boost source by its own importance or freshness.
+            strength: dict[str, float] = {}
+            if weights.graph > 0 and candidates:
+                best_by_path: dict[str, float] = {}
+                for chunk_id in candidates:
+                    path = rows[chunk_id].path
+                    best_by_path[path] = max(best_by_path.get(path, 0.0), scores[chunk_id])
+                strength = _graph_strength(conn, best_by_path=best_by_path, facts=facts)
+
+                # Pool expansion is gated on the same weight: with the graph off, the
+                # candidate set is exactly what the two modes returned, which is what the
+                # zero-weight bridge means.
+                fresh = [path for path in sorted(strength) if path not in best_by_path]
+                for row in fetch_leading_chunks(conn, fresh):
+                    if not admits(row.path):
+                        continue
+                    rows[row.id] = row
+                    candidates.add(row.id)
+                facts.update(
+                    fetch_file_metadata(conn, sorted({rows[cid].path for cid in candidates}))
+                )
     finally:
         conn.close()
 
