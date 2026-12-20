@@ -541,6 +541,13 @@ def runner_env(config: Config, *, environ: dict[str, str] | None = None) -> dict
     Hook and scheduler environments are minimal in ways discovered only in production, so the
     two things a pass cannot run without are set rather than inherited — the config file the
     parent resolved, and a `PATH` wide enough to find the classifier's CLI.
+
+    `CLAUDE_CONFIG_DIR` was the third such variable and is deliberately **not** here. Which
+    account classifies is pinned one level down, by `classifier.env` at the process that
+    actually spawns the CLI (`classify.command_runner`), because a hook-spawned runner is only
+    one of the ways a pass starts: a `memvault ingest` typed into a terminal inherits the same
+    ambient value and would still have been wrong. Setting it here as well would be a second
+    place to keep in step for no coverage the first does not already have.
     """
     env = dict(os.environ if environ is None else environ)
     env["MEMVAULT_CONFIG"] = str(config.source)

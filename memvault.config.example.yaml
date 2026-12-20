@@ -88,6 +88,23 @@ classifier:
   confidence_threshold: 0.7
   timeout_seconds: 120
 
+  # Environment variables to pin for the CLI, layered on top of whatever this process
+  # inherited. Empty (the default) means today's behaviour exactly: the CLI inherits
+  # everything, including whichever account the launching shell happened to be logged in as.
+  #
+  # Set it when "which account is paying for, and being identified by, this classification"
+  # must not depend on who started the pass. An idle-triggered pass inherits the environment of
+  # whatever session went idle, and a session's `CLAUDE_CONFIG_DIR` is not necessarily the one
+  # that owns this vault — measured once as a work login classifying personal material, which
+  # is an identity boundary rather than a preference.
+  #
+  # Values are ~- and $VAR-expanded, and are written to the pass log so the account that
+  # answered is readable there. Never put a secret here; credentials belong wherever the CLI
+  # already reads them from.
+  #
+  # env:
+  #   CLAUDE_CONFIG_DIR: ~/.claude-personal
+
 distill:
   # The verbatim-leakage guard that stands between the personal vault and the work vault.
   # Before a distilled note is written, every sentence of the raw drop is scored for how much

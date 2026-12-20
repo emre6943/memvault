@@ -15,6 +15,7 @@ import yaml
 from memvault.config import (
     CONFIG_ENV_VAR,
     XDG_CONFIG_HOME_VAR,
+    ClassifierConfig,
     ConfigError,
     VaultConfig,
     find_config,
@@ -903,3 +904,50 @@ def test_the_example_config_names_nobody_in_particular(tmp_path: Path) -> None:
 
     for path in ("~/Developer", "/Users/", "olyx"):
         assert path not in text
+
+
+class TestClassifierEnv:
+    """`classifier.env`: which account answers stops being whoever launched the pass.
+
+    Measured 2026-08-27: an idle-triggered pass inherited the *work* `CLAUDE_CONFIG_DIR` and
+    classified personal-vault material through the work login. A boundary a caller can move by
+    exporting a variable is not a boundary, so the vault names it and the engine pins it.
+    """
+
+    def _load(self, tmp_path: Path, classifier: dict) -> ClassifierConfig:
+        root = make_vault(tmp_path, "personal")
+        path = write_config(
+            tmp_path, {"vaults": {"personal": {"root": str(root)}}, "classifier": classifier}
+        )
+        return load_config(path).classifier
+
+    def test_a_vault_that_sets_nothing_gets_exactly_what_it_had(self, tmp_path: Path) -> None:
+        assert self._load(tmp_path, {"model": "opus"}).env == {}
+
+    def test_the_named_variables_are_carried_through(self, tmp_path: Path) -> None:
+        env = self._load(tmp_path, {"env": {"CLAUDE_CONFIG_DIR": "/homes/personal"}}).env
+
+        assert env == {"CLAUDE_CONFIG_DIR": "/homes/personal"}
+
+    def test_a_tilde_is_expanded_because_a_config_home_is_written_that_way(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        env = self._load(tmp_path, {"env": {"CLAUDE_CONFIG_DIR": "~/.claude-personal"}}).env
+
+        assert env == {"CLAUDE_CONFIG_DIR": str(tmp_path / ".claude-personal")}
+
+    def test_a_non_mapping_is_refused_at_load_rather_than_at_the_first_drop(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(ConfigError, match="classifier.env must be a mapping"):
+            self._load(tmp_path, {"env": ["CLAUDE_CONFIG_DIR=/x"]})
+
+    def test_an_empty_variable_name_is_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(ConfigError, match="empty variable name"):
+            self._load(tmp_path, {"env": {"  ": "/x"}})
+
+    def test_a_misspelled_key_is_still_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(ConfigError, match="unknown key\\(s\\) in classifier: envs"):
+            self._load(tmp_path, {"envs": {"CLAUDE_CONFIG_DIR": "/x"}})

@@ -65,7 +65,7 @@ _DEBOUNCE_KEYS = {
     "max_retry_minutes",
     "notify_after_refusals",
 }
-_CLASSIFIER_KEYS = {"command", "preset", "model", "confidence_threshold", "timeout_seconds"}
+_CLASSIFIER_KEYS = {"command", "preset", "model", "confidence_threshold", "timeout_seconds", "env"}
 _RANKING_KEYS = {"keyword", "semantic", "importance", "recency", "graph", "half_life_days"}
 _DISTILL_KEYS = {"overlap_threshold", "shingle_size"}
 _SEGMENT_KEYS = {"enabled", "min_chars", "max_segments", "timeout_seconds"}
@@ -118,6 +118,27 @@ def _reject_unknown(section: str, got: dict[str, Any], allowed: set[str], source
 CLASSIFIER_PRESETS = ("claude", "codex", "opencode", "custom")
 
 
+def _classifier_env(raw: Any, source: Path) -> dict[str, str]:
+    """Read `classifier.env` into a plain mapping of expanded strings.
+
+    A malformed value is refused at load rather than at the first drop: an env overlay that
+    silently did not apply would run classification against the wrong account and report
+    nothing, which is the exact failure this key exists to end.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{source}: classifier.env must be a mapping, got {type(raw).__name__}")
+
+    env: dict[str, str] = {}
+    for key, value in raw.items():
+        name = str(key).strip()
+        if not name:
+            raise ConfigError(f"{source}: classifier.env has an empty variable name")
+        env[name] = os.path.expanduser(os.path.expandvars(str(value)))
+    return env
+
+
 @dataclass(frozen=True)
 class ClassifierConfig:
     """How the ingestion pass reaches an LLM.
@@ -129,6 +150,29 @@ class ClassifierConfig:
     `preset` says which CLI that command is, which is a different question from what it is
     called: an adopter may keep the binary under any name, and a wrapper script called `claude`
     may be anything at all.
+
+    `env` pins the environment the CLI runs in. It exists because the answer to "which account
+    is paying for, and being identified by, this classification" was previously whatever
+    `CLAUDE_CONFIG_DIR` the ambient process happened to carry — and on 2026-08-27 that was
+    measured to be the *work* login classifying *personal*-vault material, because the pass was
+    launched from a work session. That is an identity and billing boundary, not a preference,
+    and a boundary a caller can move by exporting a variable is not one.
+
+    It is a **generic mapping** rather than a `claude_config_dir` key on purpose. The engine
+    ships on PyPI and must run against whatever brain an adopter already pays for (R11), so it
+    has no business knowing that one of the four presets keeps its credentials in a directory
+    named by an environment variable; that is claude's fact, and codex, opencode and a wrapper
+    script each have their own. Which value belongs here is also per-machine — the personal home
+    is `~/.claude-personal` on one host and `~/.claude` on another — and a config file is already
+    per-machine, so nothing has to guess by probing the filesystem.
+
+    Empty is the default and empty means today's behaviour exactly: no `env=` reaches
+    `subprocess.run` and the CLI inherits this process's whole environment (KTD4). A vault that
+    sets nothing is unaffected by this key existing.
+
+    Values are `~`- and `$VAR`-expanded. They are **logged once per pass** so a reader can see
+    which account answered, which makes this the wrong place for a secret; put credentials
+    where the CLI already reads them from.
     """
 
     command: str = "claude"
@@ -136,6 +180,7 @@ class ClassifierConfig:
     model: str | None = None
     confidence_threshold: float = 0.7
     timeout_seconds: int = 120
+    env: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], source: Path) -> ClassifierConfig:
@@ -163,6 +208,7 @@ class ClassifierConfig:
             model=data.get("model"),
             confidence_threshold=threshold,
             timeout_seconds=timeout,
+            env=_classifier_env(data.get("env"), source),
         )
 
 

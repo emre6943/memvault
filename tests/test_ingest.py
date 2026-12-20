@@ -15,6 +15,7 @@ visible in one commit's diff (R7).
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from dataclasses import dataclass
@@ -26,8 +27,14 @@ import pytest
 import yaml
 
 from memvault import distill as distill_module
-from memvault.classify import Classification, NeedsReview, Outcome
-from memvault.config import Config, VaultConfig, load_config
+from memvault.classify import (
+    Classification,
+    ClaudeCliClassifier,
+    CommandResult,
+    NeedsReview,
+    Outcome,
+)
+from memvault.config import ClassifierConfig, Config, VaultConfig, load_config
 from memvault.distill import Distillation, DistillationFailed, DistillOutcome
 from memvault.git_ops import GitError
 from memvault.inbox import DeclaredMetadata, InboxRecord, discover
@@ -608,6 +615,47 @@ class TestNeedsReview:
         assert len(second.filed) == 1
         assert inbox_files(scratch.personal) == []
         assert not marker_for(scratch.personal.inbox / "murky.md").exists()
+
+    def test_a_rate_limited_pass_says_so_in_the_marker_and_re_ingests_when_it_clears(
+        self, scratch: Scratch
+    ) -> None:
+        """The 2026-08-27 incident, end to end.
+
+        Four drops were held with "the classifier exited 1: no error output" while the CLI had
+        in fact said, on stdout, that a weekly usage limit had been hit and when it resets. The
+        marker has to carry that — and the drop has to file itself once the limit clears, with
+        nobody editing anything, which is what makes the marker's promise true.
+        """
+        drop(scratch.personal, "coffee.md", PERSONAL_BODY)
+
+        limited = ClaudeCliClassifier(
+            ClassifierConfig(),
+            runner=lambda argv, *, prompt, timeout: CommandResult(
+                exit_code=1,
+                stdout=json.dumps(
+                    {
+                        "is_error": True,
+                        "api_error_status": 429,
+                        "result": "You've hit your weekly limit · resets Aug 31 at 10am",
+                    }
+                ),
+            ),
+        )
+        first = ingest(scratch, classifier=limited)
+
+        assert first.status is IngestStatus.PARTIAL
+        marker = marker_for(scratch.personal.inbox / "coffee.md")
+        text = marker.read_text(encoding="utf-8")
+        assert "429" in text and "resets Aug 31" in text
+        assert "no error output" not in text
+        assert len(text.splitlines()) == 1
+
+        # A week later, the limit having reset: no edit, no rename, the marker is not a drop.
+        second = ingest(scratch)
+
+        assert len(second.filed) == 1
+        assert inbox_files(scratch.personal) == []
+        assert not marker.exists()
 
     def test_an_unparseable_drop_is_held_rather_than_filed(self, scratch: Scratch) -> None:
         drop(scratch.personal, "broken.md", "---\ndate: soon\n---\n\nSomething happened.")

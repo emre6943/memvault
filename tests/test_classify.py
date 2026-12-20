@@ -28,10 +28,14 @@ from memvault.classify import (
     NeedsReview,
     Relation,
     build_prompt,
+    command_runner,
     run_command,
 )
-from memvault.config import AreaConfig, ClassifierConfig
+from memvault.config import AreaConfig, ClassifierConfig, SegmentConfig
+from memvault.distill import ClaudeCliDistiller
 from memvault.inbox import InboxRecord, normalize
+from memvault.reflect import ClaudeCliCurator
+from memvault.segment import ClaudeCliSegmenter
 
 
 def record(
@@ -741,3 +745,99 @@ def test_a_flood_of_relations_is_capped() -> None:
 
 def test_relations_that_are_not_a_list_are_ignored() -> None:
     assert verdict_from(relations="part_of repos/MemVault").relations == ()
+
+
+class TestPinnedClassifierEnvironment:
+    """Which account classifies must be the vault's decision, not the caller's ambient one.
+
+    Measured 2026-08-27: `runner_env` deliberately sets only `MEMVAULT_CONFIG` and `PATH`, and
+    `run_command` passes no `env=`, so an idle-triggered pass inherited whatever
+    `CLAUDE_CONFIG_DIR` the session that went idle happened to export — which was the *work*
+    home, classifying *personal*-vault material. That is an identity and billing boundary.
+
+    Fixed at the process that spawns the CLI rather than in the debounce runner's environment,
+    because a hook is only one of the ways a pass starts and `memvault ingest` typed into a
+    terminal inherits exactly the same variable.
+    """
+
+    @staticmethod
+    def _capture(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+        seen: dict[str, Any] = {}
+
+        def fake_run(argv: Any, **kwargs: Any) -> Any:
+            seen["kwargs"] = kwargs
+            return subprocess.CompletedProcess(argv, 0, stdout=envelope(payload()), stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        return seen
+
+    def test_a_config_with_no_env_still_passes_no_env_at_all(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen = self._capture(monkeypatch)
+
+        ClaudeCliClassifier(ClassifierConfig()).classify(record())
+
+        assert "env" not in seen["kwargs"], "the default must stay byte-identical inheritance"
+
+    def test_a_named_variable_reaches_the_child(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen = self._capture(monkeypatch)
+        config = ClassifierConfig(env={"CLAUDE_CONFIG_DIR": "/homes/personal"})
+
+        ClaudeCliClassifier(config).classify(record())
+
+        assert seen["kwargs"]["env"]["CLAUDE_CONFIG_DIR"] == "/homes/personal"
+
+    def test_it_overrides_the_ambient_value_rather_than_deferring_to_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/homes/work")
+        seen = self._capture(monkeypatch)
+        config = ClassifierConfig(env={"CLAUDE_CONFIG_DIR": "/homes/personal"})
+
+        ClaudeCliClassifier(config).classify(record())
+
+        assert seen["kwargs"]["env"]["CLAUDE_CONFIG_DIR"] == "/homes/personal"
+
+    def test_the_rest_of_the_environment_is_still_inherited(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PATH", "/somewhere/bin")
+        seen = self._capture(monkeypatch)
+        config = ClassifierConfig(env={"CLAUDE_CONFIG_DIR": "/homes/personal"})
+
+        ClaudeCliClassifier(config).classify(record())
+
+        # An overlay, not a replacement: a CLI handed an empty world cannot find its own binary.
+        assert seen["kwargs"]["env"]["PATH"] == "/somewhere/bin"
+
+    def test_an_injected_runner_is_never_wrapped(self) -> None:
+        runner = FakeRunner()
+        config = ClassifierConfig(env={"CLAUDE_CONFIG_DIR": "/homes/personal"})
+
+        ClaudeCliClassifier(config, runner=runner).classify(record())
+
+        assert runner.calls, "the injected runner must still be the one that answers"
+
+    def test_the_pinned_environment_is_logged_so_the_account_is_answerable(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.INFO, logger="memvault.classify"):
+            command_runner(ClassifierConfig(env={"CLAUDE_CONFIG_DIR": "/homes/personal"}))
+
+        assert "CLAUDE_CONFIG_DIR=/homes/personal" in caplog.text
+
+    def test_the_other_three_call_sites_pin_it_too(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """One fix for four callers, because all four spend the same subscription."""
+        config = ClassifierConfig(env={"CLAUDE_CONFIG_DIR": "/homes/personal"})
+        built = [
+            ClaudeCliClassifier(config),
+            ClaudeCliSegmenter(config, SegmentConfig()),
+            ClaudeCliDistiller(config),
+            ClaudeCliCurator(config),
+        ]
+
+        for instance in built:
+            seen = self._capture(monkeypatch)
+            instance._runner(["claude"], prompt="p", timeout=5)  # noqa: SLF001
+            assert seen["kwargs"]["env"]["CLAUDE_CONFIG_DIR"] == "/homes/personal"

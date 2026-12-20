@@ -44,11 +44,11 @@ from memvault.classify import (
     CommandRunner,
     NeedsReview,
     _reply_text,
-    run_command,
+    command_runner,
 )
 from memvault.config import ClassifierConfig, SegmentConfig
 from memvault.inbox import InboxRecord, _normalize_text, content_id
-from memvault.presets import build_argv, envelope_for
+from memvault.presets import build_argv, envelope_for, failure_reason
 from memvault.presets import flatten as _flatten
 
 logger = logging.getLogger(__name__)
@@ -278,11 +278,11 @@ class ClaudeCliSegmenter:
         classifier: ClassifierConfig,
         config: SegmentConfig,
         *,
-        runner: CommandRunner = run_command,
+        runner: CommandRunner | None = None,
     ) -> None:
         self._classifier = classifier
         self._config = config
-        self._runner = runner
+        self._runner = runner or command_runner(classifier)
 
     def argv(self) -> list[str]:
         """The command line, exposed so a caller can log or assert on it.
@@ -314,8 +314,14 @@ class ClaudeCliSegmenter:
                 f"the segmenter did not answer within {self._config.timeout_seconds}s"
             )
         if result.exit_code != 0:
-            detail = _flatten(result.stderr) or "no error output"
-            return NeedsReview(f"the segmenter exited {result.exit_code}: {detail}")
+            failure = failure_reason(
+                "the segmenter",
+                result.exit_code,
+                result.stdout,
+                result.stderr,
+                envelope_for(self._classifier),
+            )
+            return NeedsReview(failure.reason, transient=failure.transient)
 
         reply, error = _reply_text(result.stdout, envelope_for(self._classifier))
         if error is not None or reply is None:

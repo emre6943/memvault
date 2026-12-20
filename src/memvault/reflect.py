@@ -81,7 +81,7 @@ import yaml
 
 # Borrowed rather than reimplemented, for the same reason `distill` borrows from `classify`:
 # both LLM calls unwrap the same CLI envelope, and a second copy would be free to drift.
-from memvault.classify import CommandRunner, Relation, _reply_text, run_command
+from memvault.classify import CommandRunner, Relation, _reply_text, command_runner
 from memvault.claude_mem import (
     Observation,
     ObservationWindow,
@@ -96,7 +96,7 @@ from memvault.index import iter_vault_files
 # must mean "a human should look" in each of them.
 from memvault.ingest import EXIT_FAILED, EXIT_OK, EXIT_PARTIAL, one_line
 from memvault.notify import notify_failure
-from memvault.presets import build_argv, envelope_for
+from memvault.presets import build_argv, envelope_for, failure_reason
 from memvault.presets import flatten as _flatten
 
 # The kind the note declares, imported from the module that reads it rather than re-spelled
@@ -808,9 +808,9 @@ class ClaudeCliCurator:
     default runner reaches a subprocess.
     """
 
-    def __init__(self, config: ClassifierConfig, *, runner: CommandRunner = run_command) -> None:
+    def __init__(self, config: ClassifierConfig, *, runner: CommandRunner | None = None) -> None:
         self._config = config
-        self._runner = runner
+        self._runner = runner or command_runner(config)
 
     def argv(self) -> list[str]:
         """The command line, exposed so a caller can log or assert on it.
@@ -838,8 +838,15 @@ class ClaudeCliCurator:
                 f"the curator did not answer within {self._config.timeout_seconds}s"
             )
         if result.exit_code != 0:
-            detail = _flatten(result.stderr) or "no error output"
-            return CurationFailed(f"the curator exited {result.exit_code}: {detail}")
+            return CurationFailed(
+                failure_reason(
+                    "the curator",
+                    result.exit_code,
+                    result.stdout,
+                    result.stderr,
+                    envelope_for(self._config),
+                ).reason
+            )
 
         reply, error = _reply_text(result.stdout, envelope_for(self._config))
         if error is not None or reply is None:

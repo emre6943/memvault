@@ -27,15 +27,16 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeAlias, runtime_checkable
 
 from memvault.config import AreaConfig, ClassifierConfig
 from memvault.inbox import CLASSIFICATIONS, DeclaredMetadata, InboxRecord
-from memvault.presets import Envelope, build_argv, envelope_for, unwrap
+from memvault.presets import Envelope, build_argv, envelope_for, failure_reason, unwrap
 from memvault.presets import flatten as _flatten
 
 logger = logging.getLogger(__name__)
@@ -154,6 +155,14 @@ class NeedsReview:
 
     reason: str
     confidence: float | None = None
+    #: True when the CLI was unavailable rather than wrong — a rate limit, an overloaded
+    #: upstream, a transport failure. The drop is held either way, because filing on a guess is
+    #: the one thing this module will not do, but the two facts are not the same fact: waiting
+    #: fixes this one and nothing else does, and a marker that reads like a bad model answer
+    #: sends its reader hunting for a defect in a drop that is fine. Deliberately not a separate
+    #: outcome type: every caller's branch is `Classification` or not, and a third arm would be
+    #: a new way for one of them to forget to hold.
+    transient: bool = False
 
 
 #: What a classifier returns. Callers branch on the type; there is no third state, and in
@@ -273,17 +282,32 @@ def _relations(value: Any) -> tuple[Relation, ...]:
     return tuple(kept[:MAX_RELATIONS])
 
 
-def run_command(argv: Sequence[str], *, prompt: str, timeout: int) -> CommandResult:
+def run_command(
+    argv: Sequence[str],
+    *,
+    prompt: str,
+    timeout: int,
+    env: Mapping[str, str] | None = None,
+) -> CommandResult:
     """Run the classifier command with the prompt on stdin.
 
-    No `env=` is passed, so the child inherits this process's environment — `CLAUDE_CONFIG_DIR`
-    included, which is what lets classification run on the existing subscription (KTD4). No
-    shell is involved either, so a shell function shadowing `claude` never applies; where the
+    With no `env` overlay, no `env=` is passed at all, so the child inherits this process's
+    environment — `CLAUDE_CONFIG_DIR` included, which is what lets classification run on the
+    existing subscription (KTD4). That is the default and it is unchanged. An overlay from
+    `classifier.env` is layered *on top of* the inherited environment rather than replacing it:
+    the point is to pin one or two variables the caller must not be able to move, not to hand
+    the CLI an empty world it cannot find its own home directory in.
+
+    No shell is involved either, so a shell function shadowing `claude` never applies; where the
     author still wants a specific binary, `classifier.command` takes an absolute path.
 
     The prompt goes on stdin rather than in an argument because a transcript can be far longer
     than the platform's argument limit.
     """
+    # No overlay means no `env=` keyword at all, not `env=None`. The two are identical to
+    # `subprocess`, but only the first is identical to the code that shipped, and this is the
+    # line the whole "the child inherits the subscription" property rests on.
+    extra: dict[str, Any] = {"env": {**os.environ, **env}} if env else {}
     try:
         completed = subprocess.run(
             list(argv),
@@ -292,6 +316,7 @@ def run_command(argv: Sequence[str], *, prompt: str, timeout: int) -> CommandRes
             text=True,
             timeout=timeout,
             check=False,
+            **extra,
         )
     except subprocess.TimeoutExpired:
         return CommandResult(exit_code=-1, timed_out=True)
@@ -303,6 +328,34 @@ def run_command(argv: Sequence[str], *, prompt: str, timeout: int) -> CommandRes
         stdout=completed.stdout or "",
         stderr=completed.stderr or "",
     )
+
+
+def command_runner(config: ClassifierConfig) -> CommandRunner:
+    """The runner every model-facing call site gets by default: `run_command`, environment pinned.
+
+    Built here rather than widening the `CommandRunner` protocol, which every test's stub
+    implements. The overlay is a property of the config, not of one invocation, so it is bound
+    once when the classifier / distiller / segmenter / curator is constructed and the seam stays
+    `(argv, prompt, timeout)`.
+
+    Binding it at the process that actually spawns the CLI — rather than in the debounce runner's
+    environment, which is where the missing variable was first noticed — is deliberate: a hook's
+    spawned runner is only one of the ways a pass starts, and a `memvault ingest` typed into a
+    terminal inherits the same ambient `CLAUDE_CONFIG_DIR` the hook did. One fix, both paths.
+    """
+    env = dict(config.env)
+    if env:
+        # Logged once per constructed component — so at most a handful of lines per pass —
+        # because "which account classified this" should be answerable from the pass log rather
+        # than by going looking for a transcript directory. Values, not just names: the value
+        # *is* the answer. See `ClassifierConfig.env` on why a secret must not go here.
+        summary = ", ".join(f"{key}={value}" for key, value in sorted(env.items()))
+        logger.info("classifier environment pinned: %s", summary)
+
+    def run(argv: Sequence[str], *, prompt: str, timeout: int) -> CommandResult:
+        return run_command(argv, prompt=prompt, timeout=timeout, env=env or None)
+
+    return run
 
 
 def _declared_block(declared: DeclaredMetadata) -> str:
@@ -465,11 +518,13 @@ class ClaudeCliClassifier:
         self,
         config: ClassifierConfig,
         *,
-        runner: CommandRunner = run_command,
+        runner: CommandRunner | None = None,
         areas: Sequence[AreaConfig] = (),
     ) -> None:
         self._config = config
-        self._runner = runner
+        # Default built from the config rather than being `run_command` itself, so the pinned
+        # `classifier.env` applies wherever a caller did not inject its own runner.
+        self._runner = runner or command_runner(config)
         # Held here rather than passed to `classify` so the `Classifier` protocol stays
         # `classify(record)`: the areas are a property of the vault being ingested, fixed for a
         # whole pass, and widening the seam would make every stub carry an argument it ignores.
@@ -506,8 +561,14 @@ class ClaudeCliClassifier:
                 f"the classifier did not answer within {self._config.timeout_seconds}s"
             )
         if result.exit_code != 0:
-            detail = _flatten(result.stderr) or "no error output"
-            return NeedsReview(f"the classifier exited {result.exit_code}: {detail}")
+            failure = failure_reason(
+                "the classifier",
+                result.exit_code,
+                result.stdout,
+                result.stderr,
+                envelope_for(self._config),
+            )
+            return NeedsReview(failure.reason, transient=failure.transient)
 
         reply, error = _reply_text(result.stdout, envelope_for(self._config))
         if error is not None or reply is None:

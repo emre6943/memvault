@@ -31,6 +31,13 @@ recognizes. That fallback is what lets a stub in a test, or a naive CLI that pri
 the model said, work under any preset — and it is why adding a preset cannot break the ones
 already shipped.
 
+**And what it prints when it fails.** `failure_reason` is the second half of this module and
+exists for one measured defect: every call site built its failure detail out of `stderr` alone,
+and `claude -p --output-format json` puts the actionable reason in the JSON envelope on
+*stdout*, leaving stderr empty. So four modules reported "no error output" while the CLI was
+saying, in as many words, that an OAuth session had expired or that a weekly usage limit resets
+on Saturday. One reader, four callers, same reason it is one argv table.
+
 Only `claude` is verified against a live CLI: it is the one this vault runs, and the plan's
 acceptance for this change is that `preset: claude` behaves byte-identically to the code it
 replaced. The other three are built from each CLI's documented non-interactive contract as of
@@ -152,6 +159,131 @@ PRESETS: dict[str, Preset] = {
     # added because none can be guessed — a wrapper script owns its own command line.
     "custom": Preset(name="custom", envelope=Envelope.BARE),
 }
+
+
+#: How much of a CLI's own words one failure detail carries. A review marker is a single line
+#: a human reads while standing at the inbox, and it is committed into the vault, so a CLI that
+#: answers failure with a stack trace or a whole usage screen must not turn one held drop into a
+#: kilobyte of noise in the memory repo's git diff. Truncation is announced rather than silent:
+#: a reader has to be able to tell a bounded message from a whole one before concluding the CLI
+#: said no more than this.
+MAX_DETAIL_CHARS = 400
+
+#: Above this, stdout is not parsed as JSON at all. A CLI that streams megabytes on failure is
+#: not carrying a result envelope, and parsing it would spend the pass's time proving that.
+MAX_PARSE_CHARS = 256_000
+
+#: Statuses where the fix is time rather than a person. A rate limit and an overloaded upstream
+#: are facts about the hour, not about the drop, so a marker that reads like "the model gave a
+#: bad answer" sends its reader looking for a defect in a file that is fine. 529 is Anthropic's
+#: overloaded status; 408 and the 5xx transport failures are here for the same reason.
+TRANSIENT_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
+
+
+@dataclass(frozen=True)
+class Failure:
+    """Why one CLI invocation failed, phrased for the human who finds the marker.
+
+    `transient` is the one bit worth branching on: holding the drop is right either way — the
+    engine never files on a guess — but "the weekly limit resets on Saturday" and "the reply was
+    not the JSON it was asked for" ask completely different things of the person reading it, and
+    only one of them is undone by waiting.
+    """
+
+    reason: str
+    status: int | None = None
+    transient: bool = False
+
+
+def _bounded(detail: str) -> str:
+    """Keep a detail inside `MAX_DETAIL_CHARS`, saying so when it did not fit."""
+    if len(detail) <= MAX_DETAIL_CHARS:
+        return detail
+    return f"{detail[:MAX_DETAIL_CHARS].rstrip()}… (truncated from {len(detail)} chars)"
+
+
+def _status(value: object) -> int | None:
+    """Read `api_error_status` as an int. It has been observed as both a number and a string."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _claude_failure(stdout: str) -> tuple[str | None, int | None]:
+    """Read the reason out of a `claude -p --output-format json` result object.
+
+    This is the whole point of the module's failure half. On a non-zero exit the CLI still
+    prints its envelope on **stdout** and leaves **stderr empty**, so reporting stderr alone
+    reports the one field that is guaranteed to be blank. Measured 2026-08-27 on two distinct
+    faults that had been indistinguishable for an entire investigation: an expired OAuth session
+    that could not refresh, and a weekly usage limit arriving as `api_error_status: 429` with
+    the reset time in `result`.
+    """
+    if len(stdout) > MAX_PARSE_CHARS:
+        return None, None
+    try:
+        payload: Any = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+
+    status = _status(payload.get("api_error_status"))
+    for key in ("result", "error", "message", "subtype"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return flatten(value), status
+    return None, status
+
+
+def failure_reason(
+    subject: str,
+    exit_code: int,
+    stdout: str,
+    stderr: str,
+    envelope: Envelope = Envelope.CLAUDE_JSON,
+) -> Failure:
+    """The sentence a failed CLI invocation becomes, for any of the four call sites.
+
+    Ordering is deliberate: the CLI's own structured reason first, then stderr, then whatever
+    raw stdout there was. Everything is kept rather than the first hit alone, because the two
+    channels have carried different halves of the same fault — but the whole thing is bounded,
+    so a marker stays a marker.
+    """
+    reason: str | None = None
+    status: int | None = None
+    if envelope is Envelope.CLAUDE_JSON:
+        reason, status = _claude_failure(stdout.strip())
+
+    parts: list[str] = []
+    if reason:
+        parts.append(f"api_error_status {status}: {reason}" if status else reason)
+    elif status:
+        parts.append(f"api_error_status {status}")
+
+    error_output = flatten(stderr)
+    if error_output:
+        parts.append(error_output)
+    if not parts:
+        parts.append(flatten(stdout))
+
+    detail = _bounded("; ".join(part for part in parts if part)) or "no error output"
+    transient = status in TRANSIENT_STATUSES
+    if transient:
+        detail += (
+            " — the CLI was unavailable, not wrong: waiting is the fix and the drop files "
+            "itself on a later pass, with nothing to edit"
+        )
+    return Failure(
+        reason=f"{subject} exited {exit_code}: {detail}", status=status, transient=transient
+    )
 
 
 def preset_for(name: str) -> Preset:

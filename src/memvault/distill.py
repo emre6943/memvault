@@ -76,11 +76,11 @@ from memvault.classify import (
     CommandRunner,
     Relation,
     _reply_text,
-    run_command,
+    command_runner,
 )
 from memvault.config import ClassifierConfig
 from memvault.inbox import InboxRecord
-from memvault.presets import build_argv, envelope_for
+from memvault.presets import build_argv, envelope_for, failure_reason
 from memvault.presets import flatten as _flatten
 from memvault.route import Destination, DestinationKind, RoutingResult
 from memvault.writer import (
@@ -451,9 +451,9 @@ class ClaudeCliDistiller:
     calling `distill` with the default runner reaches a subprocess.
     """
 
-    def __init__(self, config: ClassifierConfig, *, runner: CommandRunner = run_command) -> None:
+    def __init__(self, config: ClassifierConfig, *, runner: CommandRunner | None = None) -> None:
         self._config = config
-        self._runner = runner
+        self._runner = runner or command_runner(config)
 
     def argv(self) -> list[str]:
         """The command line, exposed so a caller can log or assert on it.
@@ -481,8 +481,15 @@ class ClaudeCliDistiller:
                 f"the distiller did not answer within {self._config.timeout_seconds}s"
             )
         if result.exit_code != 0:
-            detail = _flatten(result.stderr) or "no error output"
-            return DistillationFailed(f"the distiller exited {result.exit_code}: {detail}")
+            return DistillationFailed(
+                failure_reason(
+                    "the distiller",
+                    result.exit_code,
+                    result.stdout,
+                    result.stderr,
+                    envelope_for(self._config),
+                ).reason
+            )
 
         reply, error = _reply_text(result.stdout, envelope_for(self._config))
         if error is not None or reply is None:

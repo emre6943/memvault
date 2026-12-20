@@ -35,10 +35,14 @@ from memvault.config import CLASSIFIER_PRESETS, ClassifierConfig, SegmentConfig
 from memvault.distill import ClaudeCliDistiller, DistillationFailed
 from memvault.inbox import InboxRecord, normalize
 from memvault.presets import (
+    MAX_DETAIL_CHARS,
+    MAX_PARSE_CHARS,
     PRESETS,
     Envelope,
     build_argv,
     envelope_for,
+    failure_reason,
+    flatten,
     preset_for,
     unwrap,
 )
@@ -439,3 +443,193 @@ class TestReplyTextDefault:
 
     def test_the_default_envelope_is_still_claudes(self) -> None:
         assert _reply_text(claude_stdout('{"ok": true}')) == ('{"ok": true}', None)
+
+
+class TestFailureReason:
+    """What a non-zero exit becomes — the fix for "the classifier exited 1: no error output".
+
+    The whole point: `claude -p --output-format json` prints its reason on **stdout** and leaves
+    stderr empty, so a reader built out of stderr alone reports the one channel that is blank.
+    Both payloads below are the real ones, recorded 2026-08-27, and they are two different
+    faults that had been indistinguishable for an entire investigation.
+    """
+
+    OAUTH = {
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": True,
+        "result": "Failed to authenticate: OAuth session expired and could not be refreshed",
+    }
+    RATE_LIMIT = {
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": True,
+        "api_error_status": 429,
+        "result": "You've hit your weekly limit · resets Aug 31 at 10am (Europe/Amsterdam)",
+        "total_cost_usd": 0,
+    }
+
+    def test_an_expired_oauth_session_is_named_instead_of_no_error_output(self) -> None:
+        failure = failure_reason("the classifier", 1, json.dumps(self.OAUTH), "")
+
+        assert "OAuth session expired" in failure.reason
+        assert "no error output" not in failure.reason
+
+    def test_a_usage_limit_carries_its_status_and_its_reset_time(self) -> None:
+        failure = failure_reason("the classifier", 1, json.dumps(self.RATE_LIMIT), "")
+
+        assert "429" in failure.reason
+        assert "resets Aug 31" in failure.reason
+
+    def test_a_usage_limit_is_transient_and_an_unparseable_reply_is_not(self) -> None:
+        limited = failure_reason("the classifier", 1, json.dumps(self.RATE_LIMIT), "")
+        broken = failure_reason("the classifier", 1, json.dumps(self.OAUTH), "")
+
+        assert limited.transient and limited.status == 429
+        assert not broken.transient and broken.status is None
+
+    def test_a_transient_failure_says_waiting_is_the_fix(self) -> None:
+        failure = failure_reason("the classifier", 1, json.dumps(self.RATE_LIMIT), "")
+
+        assert "waiting is the fix" in failure.reason
+
+    def test_a_status_arriving_as_a_string_is_still_read(self) -> None:
+        payload = dict(self.RATE_LIMIT, api_error_status="429")
+
+        assert failure_reason("the classifier", 1, json.dumps(payload), "").transient
+
+    @pytest.mark.parametrize("status", [200, 400, 401, 403, 404])
+    def test_a_status_the_hour_will_not_change_is_not_transient(self, status: int) -> None:
+        payload = dict(self.RATE_LIMIT, api_error_status=status)
+
+        assert not failure_reason("the classifier", 1, json.dumps(payload), "").transient
+
+    def test_stderr_is_still_reported_when_the_cli_uses_it(self) -> None:
+        failure = failure_reason("the classifier", 127, "", "claude: command not found")
+
+        assert "command not found" in failure.reason
+        assert not failure.transient
+
+    def test_both_channels_survive_when_both_spoke(self) -> None:
+        failure = failure_reason(
+            "the classifier", 1, json.dumps(self.OAUTH), "warning: config unreadable"
+        )
+
+        assert "OAuth session expired" in failure.reason
+        assert "config unreadable" in failure.reason
+
+    def test_silence_on_both_channels_still_names_the_exit_code(self) -> None:
+        failure = failure_reason("the classifier", 127, "", "")
+
+        assert failure.reason == "the classifier exited 127: no error output"
+
+    @pytest.mark.parametrize("stdout", ["not json at all", "[1, 2, 3]", "{", '"a string"'])
+    def test_stdout_that_is_not_the_envelope_is_still_shown_verbatim(self, stdout: str) -> None:
+        """Unexpected shapes are the common case in a fault nobody has seen before."""
+        failure = failure_reason("the classifier", 1, stdout, "")
+
+        assert failure.reason == f"the classifier exited 1: {stdout}"
+        assert failure.status is None and not failure.transient
+
+    @pytest.mark.parametrize("stdout", ['{"result": null}', "{}", '{"result": "   "}'])
+    def test_an_envelope_with_nothing_to_say_falls_back_to_the_raw_output(
+        self, stdout: str
+    ) -> None:
+        failure = failure_reason("the classifier", 1, stdout, "")
+
+        assert failure.reason == f"the classifier exited 1: {flatten(stdout)}"
+
+    def test_an_enormous_dump_is_bounded_and_says_so(self) -> None:
+        failure = failure_reason("the classifier", 1, "", "x" * 100_000)
+
+        assert len(failure.reason) < MAX_DETAIL_CHARS + 200
+        assert "truncated from 100000 chars" in failure.reason
+
+    def test_a_reply_far_past_the_parse_ceiling_is_not_parsed_but_still_reported(self) -> None:
+        huge = json.dumps(dict(self.RATE_LIMIT, padding="p" * (MAX_PARSE_CHARS + 10)))
+
+        failure = failure_reason("the classifier", 1, huge, "")
+
+        # Unparsed, so the status is unknown and the fallback is the raw text, bounded.
+        assert failure.status is None
+        assert len(failure.reason) < MAX_DETAIL_CHARS + 200
+
+    def test_the_reason_stays_on_one_line_so_it_fits_a_review_marker(self) -> None:
+        failure = failure_reason("the classifier", 1, "", "line one\nline two\n\nline three")
+
+        assert "\n" not in failure.reason
+
+    def test_every_call_site_names_itself(self) -> None:
+        for subject in ("the classifier", "the distiller", "the segmenter", "the curator"):
+            assert failure_reason(subject, 1, "", "boom").reason.startswith(f"{subject} exited 1")
+
+    def test_a_non_claude_envelope_falls_back_to_the_raw_output(self) -> None:
+        failure = failure_reason(
+            "the classifier", 1, "stream ended early", "", Envelope.CODEX_JSONL
+        )
+
+        assert "stream ended early" in failure.reason
+
+
+class FailedRunner:
+    """A `CommandRunner` whose one answer is a failed invocation."""
+
+    def __init__(self, result: CommandResult) -> None:
+        self.result = result
+
+    def __call__(self, argv: Any, *, prompt: str, timeout: int) -> CommandResult:
+        return self.result
+
+
+class TestEveryCallSiteReportsTheClisOwnReason:
+    """The four call sites again — this time on the failure half, not the argv half."""
+
+    RATE_LIMITED = CommandResult(
+        exit_code=1,
+        stdout=json.dumps(
+            {
+                "is_error": True,
+                "api_error_status": 429,
+                "result": "You've hit your weekly limit · resets Aug 31 at 10am",
+            }
+        ),
+    )
+
+    def test_the_classifier_reports_it(self) -> None:
+        outcome = ClaudeCliClassifier(
+            ClassifierConfig(), runner=FailedRunner(self.RATE_LIMITED)
+        ).classify(normalize("a drop", "note.md"))
+
+        assert isinstance(outcome, NeedsReview)
+        assert "429" in outcome.reason and "weekly limit" in outcome.reason
+        assert outcome.transient
+
+    def test_the_segmenter_reports_it(self) -> None:
+        outcome = ClaudeCliSegmenter(
+            ClassifierConfig(), SegmentConfig(), runner=FailedRunner(self.RATE_LIMITED)
+        ).segment(normalize("a drop", "note.md"), max_segments=4)
+
+        assert isinstance(outcome, NeedsReview)
+        assert "429" in outcome.reason
+        assert outcome.transient
+
+    def test_the_distiller_reports_it(self) -> None:
+        outcome = ClaudeCliDistiller(
+            ClassifierConfig(), runner=FailedRunner(self.RATE_LIMITED)
+        ).distill(
+            normalize("a drop", "note.md"),
+            Classification(classification="work", confidence=0.9, title="T"),
+        )
+
+        assert isinstance(outcome, DistillationFailed)
+        assert "429" in outcome.reason and "weekly limit" in outcome.reason
+
+    def test_the_curator_reports_it(self) -> None:
+        outcome = ClaudeCliCurator(
+            ClassifierConfig(), runner=FailedRunner(self.RATE_LIMITED)
+        ).curate(
+            ReflectionMaterial(vault="personal", since=date(2026, 8, 1), until=date(2026, 8, 7))
+        )
+
+        assert isinstance(outcome, CurationFailed)
+        assert "429" in outcome.reason and "weekly limit" in outcome.reason
